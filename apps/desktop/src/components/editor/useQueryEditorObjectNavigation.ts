@@ -2,6 +2,7 @@ import type { EditorView as EditorViewType } from "@codemirror/view";
 import { getSqlCompletionContext } from "@/lib/sql/sqlCompletion";
 import { resolveSqlDialectId } from "@/lib/sql/semantic/dialect";
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
+import { resolveOraclePackageMemberNavigation } from "@/lib/sql/oraclePackageMemberNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
 import { extractIdentifierDetailsAt, isSqlKeyword, matchSqlObject, matchTable, resolveSqlObjectNavigationIdentity, sqlObjectNavigationTarget, sqlObjectNavigationTargetFromIdentity, sqlObjectNavigationTypeFromCompletionObjectType, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
@@ -29,6 +30,7 @@ interface QueryEditorObjectNavigationOptions {
   maxCompletionTables: number;
   dismissHoverTooltip: () => void;
   startEditorSelectionDrag: (view: EditorViewType, event: MouseEvent) => boolean;
+  endNativeSelectionDrag: () => void;
   emit: {
     (event: "closeColumnPanel"): void;
     (event: "clickTable", target: SqlObjectNavigationTarget): void;
@@ -38,7 +40,7 @@ interface QueryEditorObjectNavigationOptions {
 }
 
 export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigationOptions) {
-  const { props, view, editorRef, settingsStore, connectionStore, metadata: completionMetadata, runtime: codeMirrorRuntime, dismissHoverTooltip, startEditorSelectionDrag, emit } = options;
+  const { props, view, editorRef, settingsStore, connectionStore, metadata: completionMetadata, runtime: codeMirrorRuntime, dismissHoverTooltip, startEditorSelectionDrag, endNativeSelectionDrag, emit } = options;
   const { getEditorSemanticModel, mergeCompletionTables, usesLocalOnlyCompletionMetadata, usesOracleSessionCompletionColumns, completionCacheKey, cachedColumnsByTable, completionMetadataTarget, listCompletionColumnsForEditor } = completionMetadata;
   const SEMANTIC_SQL_COMPLETION_ENABLED = options.semanticCompletionEnabled;
   const MAX_COMPLETION_TABLES = options.maxCompletionTables;
@@ -134,7 +136,8 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
     }
     const identifier = extracted.identifier;
 
-    // Prevent default, resolve async
+    // Object navigation owns this press and may set the selection before mouseup.
+    endNativeSelectionDrag();
     event.preventDefault();
     setTimeout(async () => {
       try {
@@ -216,6 +219,22 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             }
           } catch (error) {
             console.warn("[DBX] CTE ctrl+click resolution failed:", error);
+          }
+        }
+
+        // 0b. Oracle 包源码：包里的名字先问这个包自己。包头的 `PROCEDURE X(...);` 是声明、
+        //     包体的 `PROCEDURE X(...) IS` 是实现，都不是一个叫 X 的独立过程；拿裸名去查
+        //     数据字典只会落空，然后乐观地开出一个空的 `PROCEDURE X` 源码 tab。
+        if (props.packageSource) {
+          const packageNavigation = resolveOraclePackageMemberNavigation({ source: doc, position: pos, identity, context: props.packageSource });
+          if (packageNavigation?.kind === "document") {
+            const { nameStart, nameEnd, offset } = packageNavigation.entry;
+            if (view.value === currentView && currentView.state.doc === clickedDocument) jumpToSqlRange({ from: nameStart, to: nameEnd }, { from: offset, to: nameEnd });
+            return;
+          }
+          if (packageNavigation?.kind === "packageBody") {
+            emit("openObjectSource", packageNavigation.target, false);
+            return;
           }
         }
 
